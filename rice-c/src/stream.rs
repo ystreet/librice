@@ -745,6 +745,104 @@ mod tests {
     }
 
     #[test]
+    fn two_component_nomination() {
+        let _log = crate::tests::test_init_log();
+        for order in [[1, 2], [2, 1]] {
+            let agent = Agent::builder().ice_lite(true).controlling(false).build();
+            let stream = agent.add_stream();
+            let first_component = stream.add_component();
+            let second_component = stream.add_component();
+            let local_credentials = Credentials::new("luser", "lpass");
+            let remote_credentials = Credentials::new("ruser", "rpass");
+            stream.set_local_credentials(&local_credentials);
+            stream.set_remote_credentials(&remote_credentials);
+            let pairs = order.map(|component_id| {
+                let local = Candidate::builder(
+                    component_id,
+                    crate::candidate::CandidateType::Host,
+                    TransportType::Udp,
+                    "0",
+                    SocketAddr::from(([192, 168, 1, 1], 1000 + component_id as u16)).into(),
+                )
+                .build();
+                let remote = Candidate::builder(
+                    component_id,
+                    crate::candidate::CandidateType::Host,
+                    TransportType::Udp,
+                    "0",
+                    SocketAddr::from(([192, 168, 2, 2], 2000 + component_id as u16)).into(),
+                )
+                .build();
+                stream.add_local_candidate(&local);
+                stream.add_remote_candidate(&remote);
+                (local, remote)
+            });
+            stream.end_of_local_candidates();
+            stream.end_of_remote_candidates();
+            let now = Instant::ZERO;
+
+            for (local, remote) in &pairs {
+                let request = remote_generate_check(
+                    remote,
+                    &remote_credentials,
+                    &local_credentials,
+                    true,
+                    true,
+                );
+                let reply = stream.handle_incoming_data(
+                    local.component_id(),
+                    TransportType::Udp,
+                    remote.address(),
+                    local.base_address(),
+                    &request,
+                    now,
+                    None,
+                );
+                assert!(reply.handled);
+                let transmit = agent.poll_transmit(now).unwrap();
+                assert_eq!(transmit.from, local.address());
+                assert_eq!(transmit.to, remote.address());
+                let response = Message::from_bytes(transmit.data()).unwrap();
+                assert!(response.has_class(MessageClass::Success));
+                response
+                    .validate_integrity(&MessageIntegrityCredentials::ShortTerm(
+                        ShortTermCredentials::new(local_credentials.password()),
+                    ))
+                    .unwrap();
+                assert!(agent.poll_transmit(now).is_none());
+                if local.component_id() == order[0] {
+                    assert!(matches!(agent.poll(now), AgentPoll::WaitUntilNanos(_)));
+                    assert!(first_component.selected_pair().is_none());
+                    assert!(second_component.selected_pair().is_none());
+                }
+            }
+
+            for (local, remote) in &pairs {
+                let component_id = local.component_id();
+                let AgentPoll::SelectedPair(selected) = agent.poll(now) else {
+                    unreachable!();
+                };
+                assert_eq!(selected.stream_id, stream.id());
+                assert_eq!(selected.component_id, component_id);
+                assert_eq!(&selected.local, local);
+                assert_eq!(&selected.remote, remote);
+                let AgentPoll::ComponentStateChange(change) = agent.poll(now) else {
+                    unreachable!();
+                };
+                assert_eq!(change.stream_id, stream.id());
+                assert_eq!(change.component_id, component_id);
+                assert_eq!(change.state, ComponentConnectionState::Completed);
+                let component = stream.component(component_id).unwrap();
+                assert_eq!(component.state(), ComponentConnectionState::Completed);
+                let selected = component.selected_pair().unwrap();
+                assert_eq!(&selected.local, local);
+                assert_eq!(&selected.remote, remote);
+            }
+            assert!(matches!(agent.poll(now), AgentPoll::WaitUntilNanos(_)));
+        }
+    }
+
+    #[test]
     fn ice_lite_ignores_wrong_credentials() {
         let _log = crate::tests::test_init_log();
         let agent = Agent::builder().ice_lite(true).controlling(false).build();
