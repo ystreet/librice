@@ -1364,6 +1364,8 @@ pub struct ConnCheckList {
     ice_lite: bool,
     local_end_of_candidates: bool,
     remote_end_of_candidates: bool,
+    // until when the peer may connect to a local passive TCP candidate when nothing else is left
+    passive_tcp_deadline: Option<Instant>,
     events: VecDeque<ConnCheckEvent>,
     agents: CheckStunAgents,
     stun_auth_local: ShortTermAuth,
@@ -1519,6 +1521,7 @@ impl ConnCheckList {
             ice_lite,
             local_end_of_candidates: false,
             remote_end_of_candidates: false,
+            passive_tcp_deadline: None,
             events: VecDeque::new(),
             agents: CheckStunAgents::default(),
             stun_auth_local,
@@ -1754,7 +1757,7 @@ impl ConnCheckList {
         info!("end of local candidates");
         self.local_end_of_candidates = true;
         if self.remote_end_of_candidates {
-            self.check_for_failure();
+            self.check_for_failure(None);
         }
         self.dump_check_state();
     }
@@ -1771,7 +1774,7 @@ impl ConnCheckList {
         info!("end of remote candidates");
         self.remote_end_of_candidates = true;
         if self.local_end_of_candidates {
-            self.check_for_failure();
+            self.check_for_failure(None);
         }
         self.dump_check_state();
     }
@@ -2027,7 +2030,7 @@ impl ConnCheckList {
         skip(self),
         fields(checklist.id = self.checklist_id)
     )]
-    fn check_for_failure(&mut self) {
+    fn check_for_failure(&mut self, now: Option<Instant>) {
         if self.ice_lite || self.state == CheckListState::Completed {
             return;
         }
@@ -2041,6 +2044,21 @@ impl ConnCheckList {
                 }) {
                     any_not_failed = true;
                     trace!("component {component_id} has any non-failed check");
+                } else if self.local_candidates.iter().any(|local| {
+                    // no checks are generated for passive TCP candidates, the peer has to connect
+                    matches!(local.variant, LocalCandidateVariant::TcpListener)
+                        && local.candidate.component_id == *component_id
+                        && self
+                            .remote_candidates
+                            .iter()
+                            .any(|remote| candidate_can_pair_with(&local.candidate, remote))
+                }) && now.is_none_or(|now| {
+                    now < *self
+                        .passive_tcp_deadline
+                        .get_or_insert(now + PASSIVE_TCP_CHECK_TIMEOUT)
+                }) {
+                    any_not_failed = true;
+                    trace!("component {component_id} is waiting for an incoming TCP connection");
                 } else if *state != ComponentConnectionState::Failed {
                     *state = ComponentConnectionState::Failed;
                     self.events.push_front(ConnCheckEvent::ComponentState(
@@ -2090,7 +2108,7 @@ impl ConnCheckList {
         }
         self.pairs.remove_valid(&pair);
         if self.local_end_of_candidates && self.remote_end_of_candidates {
-            self.check_for_failure();
+            self.check_for_failure(None);
         }
     }
 
@@ -2496,6 +2514,7 @@ impl ConnCheckList {
 
     fn close(&mut self) {
         self.state = CheckListState::Failed;
+        self.passive_tcp_deadline = None;
         self.component_ids.clear();
         self.local_candidates.clear();
         self.remote_candidates.clear();
@@ -2513,6 +2532,7 @@ impl ConnCheckList {
         self.state = CheckListState::Running;
         self.local_end_of_candidates = false;
         self.remote_end_of_candidates = false;
+        self.passive_tcp_deadline = None;
         let local_credentials = config
             .new_local_credentials
             .clone()
@@ -2640,6 +2660,10 @@ pub const DEFAULT_MINIMUM_SET_TICK: Duration = Duration::from_millis(50);
 /// generation's local candidates (and the sockets backing the previously selected pair)
 /// are kept alive so data can keep flowing on the old path (RFC 8445 §8.3.1).
 pub const SOCKET_GRACE_PERIOD: Duration = Duration::from_secs(3);
+// How long a component without any other remaining check waits for the peer to connect to one of
+// its passive TCP candidates (no checks are sent from these, RFC 6544 Section 6.2).  The peer's
+// check is a STUN transaction over TCP which times out after Ti = 39.5s (RFC 8489 Section 6.2.2).
+const PASSIVE_TCP_CHECK_TIMEOUT: Duration = Duration::from_millis(39_500);
 /// Minimum Ta as specified in RFC8445
 pub const MIN_TIMING_ADVANCE: Duration = Duration::from_millis(5);
 
@@ -4508,7 +4532,12 @@ impl ConnCheckListSet {
                     }
                 }
             }
-            checklist.check_for_failure();
+            checklist.check_for_failure(Some(now));
+            if checklist.state() == CheckListState::Running
+                && let Some(deadline) = checklist.passive_tcp_deadline.filter(|&d| d > now)
+            {
+                lowest_wait = lowest_wait.min(deadline);
+            }
             trace!(
                 "checklist id:{} state: {:?}",
                 checklist_id,
@@ -7012,6 +7041,128 @@ mod tests {
         assert_eq!(local_addr, pair.local.base_address);
         assert_eq!(remote_addr, pair.remote.address);
         let CheckListSetPollRet::Closed = state.local.checklist_set.poll(now) else {
+            unreachable!();
+        };
+    }
+
+    fn tcp_passive_end_of_candidates(remote_tcp_type: TcpType) -> FineControl {
+        let mut state = FineControl::builder().controlling(false);
+        state.local_peer_builder = state
+            .local_peer_builder
+            .transport(TransportType::Tcp)
+            .local_addr("127.0.0.1:1000".parse().unwrap())
+            .tcp_type(TcpType::Passive);
+        state.remote_peer_builder = state
+            .remote_peer_builder
+            .transport(TransportType::Tcp)
+            .local_addr("127.0.0.1:9".parse().unwrap())
+            .tcp_type(remote_tcp_type)
+            .priority(10);
+        let mut state = state.build();
+        state.local_list().end_of_local_candidates();
+        state.local_list().end_of_remote_candidates();
+        state
+    }
+
+    #[test]
+    fn conncheck_tcp_passive_end_of_candidates_incompatible() {
+        let _log = crate::tests::test_init_log();
+        // nothing can connect to a passive candidate from another passive candidate
+        let mut state = tcp_passive_end_of_candidates(TcpType::Passive);
+        let CheckListSetPollRet::Event {
+            checklist_id: _,
+            event: ConnCheckEvent::ComponentState(1, ComponentConnectionState::Failed),
+        } = state.local.checklist_set.poll(Instant::ZERO)
+        else {
+            unreachable!();
+        };
+    }
+
+    #[test]
+    fn conncheck_tcp_passive_end_of_candidates_timeout() {
+        let _log = crate::tests::test_init_log();
+        let mut state = tcp_passive_end_of_candidates(TcpType::Active);
+        // no checks are sent from a passive candidate, wait for the peer to connect instead
+        let deadline = Instant::ZERO + PASSIVE_TCP_CHECK_TIMEOUT;
+        assert_eq!(
+            wait_advance(&mut state.local.checklist_set, Instant::ZERO),
+            deadline
+        );
+
+        // unauthenticated requests do not add checks or extend the wait
+        let now = deadline - Duration::from_secs(1);
+        let request = generate_binding_request(
+            10,
+            true,
+            true,
+            100,
+            state.remote.local_credentials.clone().unwrap(),
+            Credentials::new("luser".into(), "wrong".into()),
+        )
+        .unwrap();
+        let transmit = Transmit::new(
+            transmit_send(TransportType::Tcp, request.finish()),
+            TransportType::Tcp,
+            "127.0.0.1:2000".parse().unwrap(),
+            state.local.peer.candidate.base_address,
+        );
+        let checklist_id = state.local.checklist_id;
+        let set = &mut state.local.checklist_set;
+        assert!(
+            set.incoming_data(checklist_id, 1, transmit, now, &mut None)
+                .handled
+        );
+        let response = set.poll_transmit(now).unwrap().transmit;
+        let response = Message::from_bytes(&response.data[2..]).unwrap();
+        assert!(response.has_class(MessageClass::Error));
+        let now = wait_advance(set, now);
+        assert_eq!(wait_advance(set, now), deadline);
+        assert!(state.local_list().pairs.pairs.is_empty());
+
+        let set = &mut state.local.checklist_set;
+        let CheckListSetPollRet::Completed = set.poll(deadline) else {
+            unreachable!();
+        };
+        let CheckListSetPollRet::Event {
+            checklist_id: _,
+            event: ConnCheckEvent::ComponentState(1, ComponentConnectionState::Failed),
+        } = set.poll(deadline)
+        else {
+            unreachable!();
+        };
+    }
+
+    #[test]
+    fn conncheck_tcp_passive_end_of_candidates_restart_close() {
+        let _log = crate::tests::test_init_log();
+        let mut state = tcp_passive_end_of_candidates(TcpType::Active);
+        let deadline = wait_advance(&mut state.local.checklist_set, Instant::ZERO);
+
+        // a new generation does not inherit the wait
+        let now = deadline - Duration::from_secs(1);
+        let remove = state.local_list().restart(&RestartStreamConfig::new());
+        let checklist_id = state.local.checklist_id;
+        state
+            .local
+            .checklist_set
+            .remove_checks(checklist_id, remove, now);
+        assert!(wait_advance(&mut state.local.checklist_set, now) > deadline);
+        let remote_candidate = state.remote.candidate.clone();
+        state.local_list().add_remote_candidate(remote_candidate);
+        state.local_list().end_of_local_candidates();
+        state.local_list().end_of_remote_candidates();
+        assert_eq!(
+            wait_advance(&mut state.local.checklist_set, deadline),
+            deadline + PASSIVE_TCP_CHECK_TIMEOUT
+        );
+
+        // closing ends the wait without failing
+        let set = &mut state.local.checklist_set;
+        set.close(deadline);
+        let CheckListSetPollRet::Completed = set.poll(deadline) else {
+            unreachable!();
+        };
+        let CheckListSetPollRet::Closed = set.poll(deadline) else {
             unreachable!();
         };
     }
