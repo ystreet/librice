@@ -4226,8 +4226,8 @@ impl ConnCheckListSet {
         let mut all_failed = true;
         let mut all_turn_closed = self.closed;
         let start_idx = self.checklist_i;
+        let mut lowest_wait = now + Duration::from_secs(99999);
         loop {
-            let mut lowest_wait = now + Duration::from_secs(99999);
             if self.checklists.is_empty() {
                 if self.closed {
                     return CheckListSetPollRet::Closed;
@@ -4369,10 +4369,12 @@ impl ConnCheckListSet {
                     TurnPollRet::Closed => (),
                     TurnPollRet::WaitUntil(wait) => {
                         all_turn_closed = false;
-                        lowest_wait = wait.max(
-                            self.last_send_time
-                                .map(|last_send| last_send + self.timing_advance)
-                                .unwrap_or(now),
+                        lowest_wait = lowest_wait.min(
+                            wait.max(
+                                self.last_send_time
+                                    .map(|last_send| last_send + self.timing_advance)
+                                    .unwrap_or(now),
+                            ),
                         );
                     }
                     TurnPollRet::TcpClose {
@@ -4447,20 +4449,22 @@ impl ConnCheckListSet {
                         all_turn_closed = false;
                         if wait == now {
                             return CheckListSetPollRet::WaitUntil(
-                                wait.max(
-                                    self.last_send_time
-                                        .map(|last_send| last_send + self.timing_advance)
-                                        .unwrap_or(now),
+                                lowest_wait.min(
+                                    wait.max(
+                                        self.last_send_time
+                                            .map(|last_send| last_send + self.timing_advance)
+                                            .unwrap_or(now),
+                                    ),
                                 ),
                             );
                         }
-                        if wait < lowest_wait {
-                            lowest_wait = wait.max(
+                        lowest_wait = lowest_wait.min(
+                            wait.max(
                                 self.last_send_time
                                     .map(|last_send| last_send + self.timing_advance)
                                     .unwrap_or(now),
-                            );
-                        }
+                            ),
+                        );
                     }
                     TurnPollRet::TcpClose {
                         local_addr,
@@ -4513,14 +4517,14 @@ impl ConnCheckListSet {
                                     check.set_state(CandidatePairState::Failed);
                                 }
                                 StunAgentPollRet::WaitUntil(wait) => {
-                                    if wait < lowest_wait {
-                                        trace!("stun poll ret {wait:?}");
-                                        lowest_wait = wait.max(
+                                    trace!("stun poll ret {wait:?}");
+                                    lowest_wait = lowest_wait.min(
+                                        wait.max(
                                             self.last_send_time
                                                 .map(|last_send| last_send + self.timing_advance)
                                                 .unwrap_or(now),
-                                        );
-                                    }
+                                        ),
+                                    );
                                 }
                             }
                         } else {
@@ -4556,7 +4560,9 @@ impl ConnCheckListSet {
                     && last_send + self.timing_advance > now
                 {
                     trace!("last send time too close to the past, waiting");
-                    return CheckListSetPollRet::WaitUntil(last_send + self.timing_advance);
+                    return CheckListSetPollRet::WaitUntil(
+                        lowest_wait.min(last_send + self.timing_advance),
+                    );
                 }
             }
 
@@ -7130,6 +7136,40 @@ mod tests {
         else {
             unreachable!();
         };
+    }
+
+    #[test]
+    fn conncheck_tcp_passive_deadline_with_idle_checklist() {
+        let _log = crate::tests::test_init_log();
+        for passive_first in [true, false] {
+            let mut state = tcp_passive_end_of_candidates(TcpType::Active);
+            let set = &mut state.local.checklist_set;
+            set.new_list();
+            // poll starts at index 1; exercise both traversal orders.
+            if passive_first {
+                set.checklists.swap(0, 1);
+            }
+
+            let deadline = Instant::ZERO + PASSIVE_TCP_CHECK_TIMEOUT;
+            assert_eq!(wait_advance(set, Instant::ZERO), deadline);
+            assert_eq!(
+                wait_advance(set, deadline - Duration::from_secs(1)),
+                deadline
+            );
+            let _ = set.poll(deadline);
+            assert_eq!(
+                set.list(state.local.checklist_id).unwrap().state(),
+                CheckListState::Failed
+            );
+            let CheckListSetPollRet::Event {
+                checklist_id,
+                event: ConnCheckEvent::ComponentState(1, ComponentConnectionState::Failed),
+            } = set.poll(deadline)
+            else {
+                unreachable!();
+            };
+            assert_eq!(checklist_id, state.local.checklist_id);
+        }
     }
 
     #[test]
