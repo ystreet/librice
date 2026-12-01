@@ -4015,6 +4015,190 @@ mod tests {
         }
     }
 
+    unsafe fn tcp_recv_transmit(
+        stream: *mut RiceStream,
+        transmit: &RiceTransmit,
+        now: i64,
+    ) -> RiceStreamIncomingData {
+        unsafe {
+            let mut ret = RiceStreamIncomingData {
+                handled: false,
+                have_more_data: false,
+                data: RiceData::Borrowed(RiceDataImpl::default()),
+            };
+            rice_stream_handle_incoming_data(
+                stream,
+                1,
+                transmit.transport,
+                transmit.from,
+                transmit.to,
+                rice_data_ptr(&transmit.data),
+                rice_data_len(&transmit.data),
+                now,
+                &mut ret,
+                core::ptr::null_mut(),
+            );
+            ret
+        }
+    }
+
+    // poll `agent` until it waits, connecting any requested socket and forwarding its transmissions
+    // to `peer`.  Returns when `agent` needs to be polled again, or `now` if `peer` received data.
+    unsafe fn tcp_pump(
+        agent: *mut RiceAgent,
+        stream: *mut RiceStream,
+        peer: *mut RiceStream,
+        now: i64,
+    ) -> i64 {
+        unsafe {
+            loop {
+                let mut poll = RiceAgentPoll::Closed;
+                rice_agent_poll(agent, now, &mut poll);
+                match poll {
+                    RiceAgentPoll::WaitUntilNanos(mut wait) => {
+                        let mut transmit = RiceTransmit::default();
+                        rice_agent_poll_transmit(agent, now, &mut transmit);
+                        while !transmit.from.is_null() {
+                            assert!(tcp_recv_transmit(peer, &transmit, now).handled);
+                            wait = now;
+                            rice_transmit_clear(&mut transmit);
+                            rice_agent_poll_transmit(agent, now, &mut transmit);
+                        }
+                        return wait;
+                    }
+                    RiceAgentPoll::AllocateSocket(ref socket) => {
+                        let addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+                        rice_stream_handle_allocated_socket(
+                            stream,
+                            socket.component_id,
+                            socket.transport,
+                            socket.from,
+                            socket.to,
+                            mut_override(RiceAddress::new(addr).into_c_full()),
+                            now,
+                        );
+                    }
+                    _ => (),
+                }
+                rice_agent_poll_clear(&mut poll);
+            }
+        }
+    }
+
+    #[test]
+    fn rice_agent_tcp_passive_after_end_of_candidates() {
+        let _log = crate::tests::test_init_log();
+        let candidate = |addr: &str, tcp_type| {
+            let addr = addr.parse().unwrap();
+            Candidate::builder(1, CandidateType::Host, TransportType::Tcp, "0", addr)
+                .priority(1000)
+                .tcp_type(tcp_type)
+                .build()
+        };
+        let active = candidate("127.0.0.1:9", TcpType::Active);
+        let passive = candidate("127.0.0.1:2000", TcpType::Passive);
+        let active_creds = Credentials::new("active".into(), "activepass".into());
+        let passive_creds = Credentials::new("passive".into(), "passivepass".into());
+        unsafe {
+            let peer =
+                |controlling, local: &Candidate, remote: &Candidate, creds: [&Credentials; 2]| {
+                    let agent = rice_agent_new(controlling, false);
+                    let stream = rice_agent_add_stream(agent);
+                    let component = rice_stream_add_component(stream);
+                    let local_creds = credentials_to_c(creds[0].clone());
+                    rice_stream_set_local_credentials(stream, local_creds);
+                    rice_credentials_free(local_creds);
+                    let remote_creds = credentials_to_c(creds[1].clone());
+                    rice_stream_set_remote_credentials(stream, remote_creds);
+                    rice_credentials_free(remote_creds);
+                    let mut candidate = RiceCandidate::into_c_full(local.clone());
+                    assert!(rice_stream_add_local_candidate(stream, &candidate));
+                    rice_candidate_clear(&mut candidate);
+                    let mut candidate = RiceCandidate::into_c_full(remote.clone());
+                    rice_stream_add_remote_candidate(stream, &candidate);
+                    rice_candidate_clear(&mut candidate);
+                    rice_stream_end_of_local_candidates(stream);
+                    rice_stream_end_of_remote_candidates(stream);
+                    (agent, stream, component)
+                };
+            let (active_agent, active_stream, active_component) =
+                peer(true, &active, &passive, [&active_creds, &passive_creds]);
+            let (passive_agent, passive_stream, passive_component) =
+                peer(false, &passive, &active, [&passive_creds, &active_creds]);
+
+            // the passive peer cannot send any checks and waits for the active peer to connect
+            let mut poll = RiceAgentPoll::Closed;
+            rice_agent_poll(passive_agent, 0, &mut poll);
+            let RiceAgentPoll::WaitUntilNanos(deadline) = poll else {
+                unreachable!("{poll:?}");
+            };
+
+            // the active peer only connects shortly before the passive peer would give up
+            let mut now = deadline - 1_000_000_000;
+            for _ in 0..100 {
+                let wait = tcp_pump(active_agent, active_stream, passive_stream, now)
+                    .min(tcp_pump(passive_agent, passive_stream, active_stream, now));
+                if rice_component_get_state(active_component) == ComponentConnectionState::Completed
+                    && rice_component_get_state(passive_component)
+                        == ComponentConnectionState::Completed
+                {
+                    break;
+                }
+                now = now.max(wait);
+            }
+            assert!(now < deadline);
+            assert_eq!(
+                rice_component_get_state(active_component),
+                ComponentConnectionState::Completed
+            );
+            assert_eq!(
+                rice_component_get_state(passive_component),
+                ComponentConnectionState::Completed
+            );
+
+            for (component, remote_stream) in [
+                (active_component, passive_stream),
+                (passive_component, active_stream),
+            ] {
+                let mut data = [1, 2, 3, 4];
+                let mut transmit = RiceTransmit::default();
+                let ret = rice_component_send(
+                    component,
+                    data.as_mut_ptr(),
+                    data.len(),
+                    now,
+                    &mut transmit,
+                );
+                assert_eq!(ret, RiceError::Success);
+                let RiceData::Borrowed(recv) =
+                    tcp_recv_transmit(remote_stream, &transmit, now).data
+                else {
+                    unreachable!();
+                };
+                assert!(!recv.ptr.is_null());
+                let recv = &core::slice::from_raw_parts(recv.ptr, recv.size)[recv.offset..];
+                assert_eq!(recv, data);
+                rice_transmit_clear(&mut transmit);
+            }
+
+            // the deadline does not apply once connected
+            tcp_pump(passive_agent, passive_stream, active_stream, deadline);
+            assert_eq!(
+                rice_component_get_state(passive_component),
+                ComponentConnectionState::Completed
+            );
+
+            for (agent, stream, component) in [
+                (active_agent, active_stream, active_component),
+                (passive_agent, passive_stream, passive_component),
+            ] {
+                rice_component_unref(component);
+                rice_stream_unref(stream);
+                rice_agent_unref(agent);
+            }
+        }
+    }
+
     #[test]
     fn rice_agent_gather_loopback() {
         unsafe {
