@@ -2276,13 +2276,6 @@ impl ConnCheckList {
             warn!("unknown nomination for pair {pair:?}");
             return;
         }
-        let component_id = self.component_ids.iter().find_map(|(id, _state)| {
-            if *id == pair.local.component_id {
-                Some(*id)
-            } else {
-                None
-            }
-        });
         // o Once a candidate pair for a component of a data stream has been
         //   nominated, and the state of the checklist associated with the data
         //   stream is Running, the ICE agent MUST remove all candidate pairs
@@ -2349,7 +2342,8 @@ impl ConnCheckList {
                     if component_ids_selected.contains(&check_component_id) {
                         return component_ids_selected;
                     }
-                    if let Some(component_id) = component_id {
+                    let component_id = check_component_id;
+                    if self.component_ids.iter().any(|(id, _)| *id == component_id) {
                         let Some(agent_id) =
                             check.and_then(|check| check.agent_id()).or_else(|| {
                                 if self.ice_lite {
@@ -5650,6 +5644,174 @@ mod tests {
         let remotes = list.remote_candidates();
         assert_eq!(remotes.len(), 1);
         assert_eq!(remotes[0], remote.candidate);
+    }
+
+    #[test]
+    fn nominated_pairs_have_their_own_component_ids() {
+        let _log = crate::tests::test_init_log();
+        for transport in [TransportType::Udp, TransportType::Tcp] {
+            for ice_lite in [false, true] {
+                for order in [[1, 2], [2, 1]] {
+                    let mut set = ConnCheckListSet::builder(0, false)
+                        .ice_lite(ice_lite)
+                        .build();
+                    let checklist_id = set.new_list();
+                    let list = set.mut_list(checklist_id).unwrap();
+                    list.add_component(1);
+                    list.add_component(2);
+                    let local_credentials = Credentials::new("luser".into(), "lpass".into());
+                    let remote_credentials = Credentials::new("ruser".into(), "rpass".into());
+                    list.set_local_credentials(local_credentials.clone());
+                    list.set_remote_credentials(remote_credentials.clone());
+                    let peers = order.map(|component_id| {
+                        let local = Peer::builder()
+                            .component_id(component_id)
+                            .transport(transport)
+                            .local_credentials(local_credentials.clone())
+                            .remote_credentials(remote_credentials.clone())
+                            .local_addr(SocketAddr::from(([127, 0, 0, 1], component_id as u16)))
+                            .build();
+                        let mut remote = Peer::builder()
+                            .component_id(component_id)
+                            .transport(transport)
+                            .local_credentials(remote_credentials.clone())
+                            .remote_credentials(local_credentials.clone())
+                            .local_addr(SocketAddr::from(([127, 0, 0, 2], component_id as u16)));
+                        if transport == TransportType::Tcp {
+                            remote = remote.tcp_type(TcpType::Active);
+                        }
+                        let remote = remote.build();
+                        assert!(list.add_local_candidate(local.candidate.clone()));
+                        list.add_remote_candidate(remote.candidate.clone());
+                        (local, remote)
+                    });
+                    let mut now = Instant::ZERO;
+                    for (local, remote) in &peers {
+                        let component_id = local.candidate.component_id;
+                        let (mut remote_agent, remote_auth, mut local_auth) =
+                            remote.stun_agent_with_remote(local.candidate.address);
+                        let request = remote_generate_check(
+                            remote,
+                            &mut remote_agent,
+                            local.candidate.address,
+                            true,
+                            true,
+                            now,
+                        )
+                        .reinterpret_data(|data| transmit_send(transport, data));
+                        assert!(
+                            set.incoming_data(checklist_id, component_id, request, now, &mut None)
+                                .handled
+                        );
+                        let response = set.poll_transmit(now).unwrap();
+                        assert_eq!(response.checklist_id, checklist_id);
+                        assert_eq!(response.transmit.from, local.candidate.address);
+                        assert_eq!(response.transmit.to, remote.candidate.address);
+                        let offset = if transport == TransportType::Tcp {
+                            2
+                        } else {
+                            0
+                        };
+                        let response =
+                            Message::from_bytes(&response.transmit.data[offset..]).unwrap();
+                        assert!(response.has_class(MessageClass::Success));
+                        assert_eq!(
+                            local_auth.validate_incoming_message(&response).unwrap(),
+                            Some(IntegrityAlgorithm::Sha1)
+                        );
+                        assert!(remote_agent.handle_stun_message_with_time(
+                            &response,
+                            local.candidate.address,
+                            now
+                        ));
+
+                        if !ice_lite {
+                            now = wait_advance(&mut set, now);
+                            let CheckListSetPollRet::Event {
+                                checklist_id: id,
+                                event:
+                                    ConnCheckEvent::ComponentState(
+                                        cid,
+                                        ComponentConnectionState::Connecting,
+                                    ),
+                            } = set.poll(now)
+                            else {
+                                unreachable!();
+                            };
+                            assert_eq!((id, cid), (checklist_id, component_id));
+                            let check = set.poll_transmit(now).unwrap();
+                            assert_eq!(check.checklist_id, checklist_id);
+                            assert_eq!(check.transmit.from, local.candidate.address);
+                            assert_eq!(check.transmit.to, remote.candidate.address);
+                            let response = reply_to_conncheck(
+                                &mut remote_agent,
+                                &remote_auth,
+                                &remote_credentials,
+                                &local_credentials,
+                                check.transmit,
+                                None,
+                                None,
+                                now,
+                            )
+                            .unwrap();
+                            assert!(
+                                set.incoming_data(
+                                    checklist_id,
+                                    component_id,
+                                    response,
+                                    now,
+                                    &mut None,
+                                )
+                                .handled
+                            );
+                            let Some(ConnCheckEvent::ComponentState(
+                                cid,
+                                ComponentConnectionState::Connected,
+                            )) = set.mut_list(checklist_id).unwrap().poll_event()
+                            else {
+                                unreachable!();
+                            };
+                            assert_eq!(cid, component_id);
+                        }
+                        if component_id == order[0] {
+                            let list = set.mut_list(checklist_id).unwrap();
+                            assert_eq!(list.state(), CheckListState::Running);
+                            assert!(list.poll_event().is_none());
+                        }
+                        now += Duration::from_millis(50);
+                    }
+
+                    let list = set.mut_list(checklist_id).unwrap();
+                    assert_eq!(list.state(), CheckListState::Completed);
+                    for (local, remote) in &peers {
+                        let pair =
+                            CandidatePair::new(local.candidate.clone(), remote.candidate.clone());
+                        let component_id = pair.local.component_id;
+                        let Some(ConnCheckEvent::SelectedPair(id, selected)) = list.poll_event()
+                        else {
+                            unreachable!();
+                        };
+                        assert_eq!(id, component_id);
+                        assert_eq!(selected.candidate_pair(), &pair);
+                        assert_eq!(selected.candidate_pair().remote.component_id, id);
+                        let Some(ConnCheckEvent::ComponentState(
+                            id,
+                            ComponentConnectionState::Completed,
+                        )) = list.poll_event()
+                        else {
+                            unreachable!();
+                        };
+                        assert_eq!(id, component_id);
+                    }
+                    assert!(list.poll_event().is_none());
+                    assert!(matches!(set.poll(now), CheckListSetPollRet::Completed));
+                    assert!(matches!(
+                        set.poll(now + Duration::from_secs(20)),
+                        CheckListSetPollRet::WaitUntil(_)
+                    ));
+                }
+            }
+        }
     }
 
     // simplified version of ConnCheckList handle_binding_request that doesn't
